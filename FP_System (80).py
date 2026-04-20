@@ -210,13 +210,66 @@ def normalize_name(s: str) -> str:
     s = unicodedata.normalize("NFKC", s or "")
     s = s.replace("\u200b", "").replace("\u200d", "").replace("\ufe0f", "")
     s = re.sub(r"<a?:\w+:\d+>", "", s)
-    s = s.strip()
+    s = s.replace("\\-", "-")
+    s = s.replace("\\_", "_")
+    s = s.replace("\\ ", " ")
+    s = s.replace("\\\\", "\\")
+    s = s.replace("\\", "")
+    s = re.sub(r"\s+", " ", s).strip()
     return s[:64]
 
 def _canon_db_key(s: str) -> str:
     s = unicodedata.normalize("NFKC", s or "")
     s = s.replace("\u200b", "").replace("\u200d", "").replace("\ufe0f", "")
     return s.strip().lower()
+
+def _compact_name_key(s: str) -> str:
+    x = normalize_name(s).lower().replace("_", " ")
+    x = re.sub(r"[^a-z0-9 ]+", " ", x)
+    x = re.sub(r"\s+", " ", x).strip()
+    return x
+
+def _squash_name_key(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", _compact_name_key(s))
+
+def _undecorated_variants(s: str) -> List[str]:
+    raw = normalize_name(s)
+    if not raw:
+        return []
+
+    pending = {raw, raw.replace("_", " ")}
+    variants: Set[str] = set()
+    seen: Set[str] = set()
+
+    while pending:
+        cur = normalize_name(pending.pop())
+        if not cur:
+            continue
+        key = cur.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        variants.add(cur)
+
+        m = re.match(r"^\s*[xX][\s_]+(.+?)[\s_]+[xX]\s*$", cur)
+        if m:
+            pending.add(m.group(1))
+        m2 = re.match(r"^\s*[-_~`'\".\s]+(.+?)\s*[-_~`'\".\s]+\s*$", cur)
+        if m2:
+            pending.add(m2.group(1))
+
+    ordered: List[str] = []
+    used: Set[str] = set()
+    for v in variants:
+        vv = normalize_name(v)
+        if not vv:
+            continue
+        lk = vv.lower()
+        if lk in used:
+            continue
+        used.add(lk)
+        ordered.append(vv)
+    return ordered
 
 def _canon_server_key(s: str) -> str:
     return re.sub(r"[\s_-]+", "", _canon_db_key(s))
@@ -496,19 +549,27 @@ def load_linked_players() -> Dict[str, Any]:
     return lp or {"guilds": {}}
 
 def _normalize_gamertag(s: str) -> str:
-    return normalize_name(s).lower()
+    x = _compact_name_key(s)
+    m = re.match(r"^\s*x\s+(.+?)\s+x\s*$", x, flags=re.IGNORECASE)
+    if m:
+        x = _compact_name_key(m.group(1))
+    return re.sub(r"[^a-z0-9]+", "", x)
 
 def _find_linked_discord_id_for_name(server_key: str, killfeed_name: str, guild_id: Optional[int] = None) -> Optional[int]:
     data = load_linked_players()
     wanted_server = _canon_server_key(server_key)
-    wanted_name = _normalize_gamertag(killfeed_name)
+    wanted_names = {
+        _normalize_gamertag(v)
+        for v in (_undecorated_variants(killfeed_name) or [killfeed_name])
+    }
+    wanted_names = {x for x in wanted_names if x}
     def scan_players(players: List[Dict[str, Any]]) -> Optional[int]:
         for p in players or []:
             try:
                 for lk in p.get("links", []) or []:
                     if _canon_server_key(lk.get("server_key", "")) != wanted_server:
                         continue
-                    if _normalize_gamertag(lk.get("gamertag", "")) == wanted_name:
+                    if _normalize_gamertag(lk.get("gamertag", "")) in wanted_names:
                         did = p.get("discord_id")
                         return int(did) if did else None
             except Exception:
@@ -1951,18 +2012,61 @@ class FPSystem(commands.Cog):
 
     def _match_player(self, server_key: str, player_name: str) -> Tuple[Optional[Dict[str, Any]], Optional[int], str]:
         data = load_factions()
-        pn = (player_name or "").strip().lower()
+        wanted_variants = _undecorated_variants(player_name) or [normalize_name(player_name)]
+        wanted_norm = {normalize_name(v).lower() for v in wanted_variants if normalize_name(v)}
+        wanted_compact = {_compact_name_key(v) for v in wanted_variants if _compact_name_key(v)}
+        wanted_squash = {_squash_name_key(v) for v in wanted_variants if _squash_name_key(v)}
+
+        def matches_name(other: str) -> bool:
+            other_variants = _undecorated_variants(other) or [normalize_name(other)]
+            for v in other_variants:
+                if not v:
+                    continue
+                if normalize_name(v).lower() in wanted_norm:
+                    return True
+                if _compact_name_key(v) in wanted_compact:
+                    return True
+                if _squash_name_key(v) in wanted_squash:
+                    return True
+            return False
+
         for f in data.get("factions", []):
             if _canon_server_key(f.get("server", "")) != _canon_server_key(server_key):
                 continue
-            ln = (f.get("leader_name") or "").strip().lower()
-            if ln and ln == pn:
+            ln = f.get("leader_name") or ""
+            if ln and matches_name(ln):
                 return f, int(f.get("leader_id", 0)) or None, f.get("leader_name") or player_name
             for m in f.get("members", []) or []:
-                nm = (m.get("name") or "").strip().lower()
-                if nm and nm == pn:
+                nm = m.get("name") or ""
+                if nm and matches_name(nm):
                     return f, int(m.get("id", 0)) or None, (m.get("name") or player_name)
         return None, None, player_name
+
+    def _backfill_should_skip_nonfaction(
+        self,
+        server_key: str,
+        attacker: str,
+        victim: str,
+        guild_hint_id: Optional[int],
+    ) -> Tuple[bool, bool]:
+        killer_fx, _killer_id, _killer_disp = self._match_player(server_key, attacker)
+        victim_fx, _victim_id, _victim_disp = self._match_player(server_key, victim)
+
+        if not killer_fx:
+            fx2, _uid2, _disp2 = _match_player_via_links(server_key, attacker, guild_hint_id)
+            if fx2:
+                killer_fx = fx2
+
+        if not victim_fx:
+            fxv, _uidv, _dispv = _match_player_via_links(server_key, victim, guild_hint_id)
+            if fxv:
+                victim_fx = fxv
+
+        if not killer_fx:
+            return True, True
+        if victim_fx and _canon_db_key(killer_fx.get("name", "")) == _canon_db_key(victim_fx.get("name", "")):
+            return True, False
+        return False, False
 
     def _build_kill_details(self, server_label: str, ev: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         ev = ev or {}
@@ -2953,6 +3057,33 @@ class FPSystem(commands.Cog):
                 await interaction.followup.send(embed=emb, ephemeral=True)
                 return
             target_key, _ = self._normalize_server_input(server)
+
+        reg2 = getattr(self.bot, "registry", None)
+        def event_server_key(server_display: str) -> str:
+            mapped_key = None
+            s_disp_low = (server_display or "").strip().lower()
+            if reg2:
+                for s in reg2.list():
+                    key_low = (s.key or "").strip().lower()
+                    disp_low = (s.display_name or "").strip().lower()
+                    if s_disp_low == key_low or s_disp_low == disp_low or (disp_low and disp_low in s_disp_low) or (key_low and key_low in s_disp_low):
+                        mapped_key = s.key
+                        break
+            if not mapped_key:
+                fam = _canon_key_strict_or_family(server_display)
+                mapped_key = fam if fam else (server_display or "").strip()
+            return mapped_key
+
+        if scope.value == "server":
+            target_norm = _canon_server_key(target_key)
+            target_events = [
+                ev for ev in events
+                if _canon_server_key(event_server_key(ev.get("server") or "")) == target_norm
+            ]
+        else:
+            target_events = events
+        events_considered = len(target_events)
+
         async with self.db.lock:
             c = self.db.conn.cursor()
             if scope.value == "all":
@@ -2983,7 +3114,9 @@ class FPSystem(commands.Cog):
                 print(f"[FP] Could not remove {KILLFEED_CURSORS_JSON}: {e}")
         processed = 0
         skipped = 0
-        for idx, ev in enumerate(events):
+        faction_skipped = 0
+        guild_hint_id = self.bot.guilds[0].id if self.bot.guilds else None
+        for idx, ev in enumerate(target_events):
             try:
                 attacker = normalize_name(ev.get("attacker") or "")
                 victim = normalize_name(ev.get("victim") or "")
@@ -2992,20 +3125,18 @@ class FPSystem(commands.Cog):
                 if not attacker or not victim or not server_display:
                     skipped += 1
                     continue
-                if scope.value == "server":
-                    reg2 = getattr(self.bot, "registry", None)
-                    if reg2:
-                        mapped_key = None
-                        s_disp_low = (server_display or "").strip().lower()
-                        for s in reg2.list():
-                            key_low = (s.key or "").strip().lower()
-                            disp_low = (s.display_name or "").strip().lower()
-                            if s_disp_low == key_low or s_disp_low == disp_low or key_low in s_disp_low or disp_low in s_disp_low:
-                                mapped_key = s.key
-                                break
-                        if mapped_key and _canon_server_key(mapped_key) != _canon_server_key(target_key):
-                            skipped += 1
-                            continue
+                server_key_for_match = target_key if scope.value == "server" else event_server_key(server_display)
+                should_skip, no_faction_match = self._backfill_should_skip_nonfaction(
+                    server_key_for_match,
+                    attacker,
+                    victim,
+                    guild_hint_id,
+                )
+                if should_skip:
+                    skipped += 1
+                    if no_faction_match:
+                        faction_skipped += 1
+                    continue
                 await self._process_kill(attacker, victim, server_display, created_at_iso=ts, silent=no_log_messages, ev_extra=ev)
                 processed += 1
                 if processed % 500 == 0:
@@ -3014,16 +3145,20 @@ class FPSystem(commands.Cog):
                 skipped += 1
                 continue
         emb = card_embed("✅ Backfill Complete", discord.Color.brand_green(), interaction.user)
-        lines = [
-            kv("Scope", "All Servers" if scope.value == "all" else f"Server: {target_key}"),
-            kv("Events in JSON", f"{total_events}"),
+        lines = [kv("Scope", "All Servers" if scope.value == "all" else f"Server: {target_key}")]
+        if scope.value == "all":
+            lines.append(kv("Events in JSON", f"{total_events}"))
+        else:
+            lines.append(kv("Events Considered", f"{events_considered}"))
+        lines.extend([
             kv("Processed", f"{processed}"),
             kv("Skipped", f"{skipped}"),
+            kv("Skipped (No Faction Match)", f"{faction_skipped}"),
             kv("Purge", summary_purge),
             kv("Killfeed Cursors Reset", "Yes" if rescan_channels else "No"),
             kv("Silent Mode", "Yes (no embeds)" if no_log_messages else "No (embeds posted)"),
             kv("Finished", now_central_str()),
-        ]
+        ])
         emb.description = "\n".join(lines)
         await interaction.followup.send(embed=emb, ephemeral=True)
 
